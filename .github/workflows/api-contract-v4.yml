@@ -60,8 +60,6 @@ jobs:
       REPS: ${{ matrix.reps }}
       PROFILE: ${{ matrix.profile }}
       BATCH: ${{ matrix.batch }}
-      PG_ID: ${{ job.services.postgres.id }}
-      RABBIT_ID: ${{ job.services.rabbit.id }}
       ASPNETCORE_URLS: http://127.0.0.1:5080
       ROWS: 1024
       BACKLOG: 512
@@ -221,6 +219,9 @@ jobs:
           sudo tc filter add dev lo protocol ip parent 1: prio 1 u32 match ip protocol 6 0xff match ip sport 5432 0xffff flowid 1:3
           sudo tc -s qdisc show dev lo | tee results/netem.txt
       - name: Pin load generator apart from backend and execute V4
+        env:
+          PG_ID: ${{ job.services.postgres.id }}
+          RABBIT_ID: ${{ job.services.rabbit.id }}
         run: |
           set -euo pipefail
           python - <<'PY'
