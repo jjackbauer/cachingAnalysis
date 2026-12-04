@@ -226,13 +226,14 @@ jobs:
                                   if mode=='queued':assert r.headers.get('Location')==f'/operations/{ident}'
                                   acks[ident]=time.time()
                           # Warm both endpoints with identical 64-operation burst; drain before reset.
+                          await query(ctl,'/reset','POST')
                           ws={};wa={}
                           await asyncio.gather(*(submit(i,ws,wa) for i in range(64)))
                           for _ in range(1800):
                               p=await query(ctl,'/progress')
                               if p=={'completed':64,'pending':0}:break
                               await asyncio.sleep(.05)
-                          else:raise RuntimeError('warmup drain timeout')
+                          else:raise RuntimeError(f'warmup drain timeout: {p}')
                           await query(ctl,'/reset','POST')
                           starts={};acks={};peak_pending=0;first_all=None
                           begin=time.time()
