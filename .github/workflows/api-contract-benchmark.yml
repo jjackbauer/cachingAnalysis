@@ -1,0 +1,293 @@
+name: API contract benchmark - completion vs acceptance
+on:
+  push:
+    branches: [experiment/postgres-sync-async]
+    paths: ['.github/workflows/api-contract-benchmark.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  benchmark:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        delay: [0, 10]
+        rows: [1024, 4096]
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: bench
+          POSTGRES_PASSWORD: bench
+          POSTGRES_DB: bench
+        ports: ['5432:5432']
+        options: >-
+          --health-cmd "pg_isready -U bench -d bench"
+          --health-interval 2s --health-timeout 3s --health-retries 30
+    env:
+      BENCH_DB: Host=127.0.0.1;Database=bench;Username=bench;Password=bench;Maximum Pool Size=80;SSL Mode=Disable;Timeout=30;Command Timeout=60
+      BENCH_ROWS: ${{ matrix.rows }}
+      BENCH_DELAY: ${{ matrix.delay }}
+      ASPNETCORE_URLS: http://127.0.0.1:5080
+    steps:
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+      - name: Build API
+        run: |
+          mkdir -p /tmp/contract results
+          cd /tmp/contract
+          cat > Api.csproj <<'EOF'
+          <Project Sdk="Microsoft.NET.Sdk.Web">
+            <PropertyGroup><TargetFramework>net8.0</TargetFramework><ImplicitUsings>enable</ImplicitUsings><Nullable>enable</Nullable></PropertyGroup>
+            <ItemGroup><PackageReference Include="Npgsql" Version="8.0.8" /></ItemGroup>
+          </Project>
+          EOF
+          cat > Program.cs <<'EOF'
+          using Npgsql;
+          using System.Diagnostics;
+          var builder=WebApplication.CreateBuilder(args);
+          builder.Logging.ClearProviders();
+          var app=builder.Build();
+          await using var db=NpgsqlDataSource.Create(Environment.GetEnvironmentVariable("BENCH_DB")!);
+          int rows=int.Parse(Environment.GetEnvironmentVariable("BENCH_ROWS")!);
+          bool queued=Environment.GetEnvironmentVariable("BENCH_MODE")=="queued";
+          if(Environment.GetEnvironmentVariable("BENCH_INIT")=="1"){
+              await using var seed=db.CreateCommand($"""
+                  CREATE TABLE items (account int NOT NULL,line int NOT NULL,unit bigint NOT NULL,qty bigint NOT NULL,PRIMARY KEY(account,line));
+                  CREATE TABLE jobs (id uuid PRIMARY KEY, account int NOT NULL, admitted timestamptz NOT NULL DEFAULT clock_timestamp());
+                  CREATE INDEX jobs_order ON jobs(admitted,id);
+                  CREATE TABLE journal (id uuid PRIMARY KEY, account int NOT NULL, subtotal bigint NOT NULL, discount bigint NOT NULL,total bigint NOT NULL,finished timestamptz NOT NULL DEFAULT clock_timestamp());
+                  INSERT INTO items SELECT a,j,100+(a*31+j*17)%4000,1+j%5 FROM generate_series(0,255) a CROSS JOIN generate_series(0,{rows-1}) j;
+                  ANALYZE items;
+                  """);
+              await seed.ExecuteNonQueryAsync();
+          }
+          using var slots=new SemaphoreSlim(32);
+          app.MapPost("/sync/{account:int}/{id:guid}", async (int account, Guid id, CancellationToken ct)=>{
+              if(account is <0 or >=256)return Results.BadRequest();
+              await slots.WaitAsync(ct);
+              try {
+                  await using var conn=await db.OpenConnectionAsync(ct);
+                  await using var tx=await conn.BeginTransactionAsync(ct);
+                  var q=await Process(conn,tx,account,id,ct);
+                  await tx.CommitAsync(ct);
+                  return Results.Ok(q);
+              } finally {slots.Release();}
+          });
+          app.MapPost("/async/{account:int}/{id:guid}", async (int account,Guid id,CancellationToken ct)=>{
+              if(account is <0 or >=256)return Results.BadRequest();
+              await using var cmd=db.CreateCommand("INSERT INTO jobs(id,account) VALUES (@id,@a)");
+              cmd.Parameters.AddWithValue("id",id);cmd.Parameters.AddWithValue("a",account);
+              await cmd.ExecuteNonQueryAsync(ct);
+              return Results.Accepted($"/operations/{id}",new {id});
+          });
+          app.MapGet("/operations/{id:guid}", async (Guid id,CancellationToken ct)=>{
+              await using var cmd=db.CreateCommand("SELECT subtotal,discount,total FROM journal WHERE id=@id");
+              cmd.Parameters.AddWithValue("id",id);
+              await using var r=await cmd.ExecuteReaderAsync(ct);
+              if(await r.ReadAsync(ct))return Results.Ok(new Quote(r.GetInt64(0),r.GetInt64(1),r.GetInt64(2)));
+              return Results.Accepted();
+          });
+          app.MapGet("/health",()=>Results.Ok());
+          app.MapGet("/probe",async ()=>{
+              await using var c=await db.OpenConnectionAsync();
+              await using var cmd=new NpgsqlCommand("SELECT 1",c);
+              await cmd.ExecuteScalarAsync();
+              var sw=Stopwatch.StartNew();
+              for(int i=0;i<20;i++)await cmd.ExecuteScalarAsync();
+              return Results.Ok(sw.Elapsed.TotalMilliseconds/20);
+          });
+          app.MapPost("/reset",async ()=>{
+              await using var cmd=db.CreateCommand("TRUNCATE jobs,journal");
+              await cmd.ExecuteNonQueryAsync();
+              return Results.Ok();
+          });
+          app.MapGet("/progress",async ()=>{
+              await using var cmd=db.CreateCommand("SELECT (SELECT count(*) FROM journal),(SELECT count(*) FROM jobs)");
+              await using var r=await cmd.ExecuteReaderAsync();await r.ReadAsync();
+              return Results.Ok(new {completed=r.GetInt64(0),pending=r.GetInt64(1)});
+          });
+          app.MapGet("/results",async ()=>{
+              await using var cmd=db.CreateCommand("SELECT id,account,subtotal,discount,total,extract(epoch from finished)::double precision FROM journal");
+              await using var r=await cmd.ExecuteReaderAsync();
+              var result=new List<object>();
+              while(await r.ReadAsync())result.Add(new {id=r.GetGuid(0),account=r.GetInt32(1),subtotalCents=r.GetInt64(2),discountCents=r.GetInt64(3),totalCents=r.GetInt64(4),finished=r.GetDouble(5)});
+              return Results.Ok(result);
+          });
+          var stop=app.Lifetime.ApplicationStopping;
+          async Task Worker(){
+              while(!stop.IsCancellationRequested){
+                  try {
+                      bool found=false;
+                      await using(var conn=await db.OpenConnectionAsync(stop))
+                      await using(var tx=await conn.BeginTransactionAsync(stop)){
+                          Guid id=Guid.Empty;int a=0;
+                          await using(var claim=new NpgsqlCommand("SELECT id,account FROM jobs ORDER BY admitted,id LIMIT 1 FOR UPDATE SKIP LOCKED",conn,tx))
+                          await using(var r=await claim.ExecuteReaderAsync(stop)){
+                              if(await r.ReadAsync(stop)){id=r.GetGuid(0);a=r.GetInt32(1);found=true;}
+                          }
+                          if(found){
+                              await Process(conn,tx,a,id,stop);
+                              await using var del=new NpgsqlCommand("DELETE FROM jobs WHERE id=@id",conn,tx);
+                              del.Parameters.AddWithValue("id",id);
+                              await del.ExecuteNonQueryAsync(stop);
+                              await tx.CommitAsync(stop);
+                          }
+                      }
+                      if(!found)await Task.Delay(20,stop);
+                  } catch(OperationCanceledException) when(stop.IsCancellationRequested){break;}
+                    catch(Exception e){Console.Error.WriteLine(e);await Task.Delay(100,stop);}
+              }
+          }
+          var workers=queued?Enumerable.Range(0,32).Select(_=>Task.Run(Worker)).ToArray():Array.Empty<Task>();
+          await app.RunAsync();
+          await Task.WhenAll(workers);
+          static async Task<Quote> Process(NpgsqlConnection c,NpgsqlTransaction tx,int a,Guid id,CancellationToken ct){
+              long s=0;
+              await using(var read=new NpgsqlCommand("SELECT unit,qty FROM items WHERE account=@a ORDER BY line",c,tx)){
+                  read.Parameters.AddWithValue("a",a);
+                  await using var r=await read.ExecuteReaderAsync(ct);
+                  while(await r.ReadAsync(ct))s=checked(s+r.GetInt64(0)*r.GetInt64(1));
+              }
+              long d=s>=100000?s*5/100:0;
+              var q=new Quote(s,d,s-d);
+              await using var write=new NpgsqlCommand("INSERT INTO journal(id,account,subtotal,discount,total) VALUES (@id,@a,@s,@d,@t)",c,tx);
+              write.Parameters.AddWithValue("id",id);write.Parameters.AddWithValue("a",a);write.Parameters.AddWithValue("s",s);write.Parameters.AddWithValue("d",d);write.Parameters.AddWithValue("t",s-d);
+              await write.ExecuteNonQueryAsync(ct);
+              return q;
+          }
+          record Quote(long SubtotalCents,long DiscountCents,long TotalCents);
+          EOF
+          dotnet build -c Release
+          python -m pip install aiohttp==3.12.15
+      - name: Seed database and verify network delay
+        run: |
+          set -euo pipefail
+          BENCH_INIT=1 dotnet /tmp/contract/bin/Release/net8.0/Api.dll > results/init.log 2>&1 &
+          pid=$!
+          trap 'kill "$pid" 2>/dev/null || true' EXIT
+          for i in $(seq 1 90); do curl -fsS http://127.0.0.1:5080/health && break; sleep 1; done
+          base=$(curl -fsS http://127.0.0.1:5080/probe)
+          if [ "$BENCH_DELAY" -gt 0 ]; then
+            sudo tc qdisc add dev lo root handle 1: prio bands 3 priomap 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+            sudo tc qdisc add dev lo parent 1:3 handle 30: netem delay "${BENCH_DELAY}ms" limit 100000
+            sudo tc filter add dev lo protocol ip parent 1: prio 1 u32 match ip protocol 6 0xff match ip sport 5432 0xffff flowid 1:3
+          fi
+          actual=$(curl -fsS http://127.0.0.1:5080/probe)
+          python - "$base" "$actual" <<'PY'
+          import sys,os,json
+          d=int(os.environ['BENCH_DELAY']);a,b=map(float,sys.argv[1:])
+          print("PROBE "+json.dumps(dict(delay=d,baseline=a,actual=b)))
+          assert d==0 or b-a>=d*.5
+          PY
+          kill "$pid"; wait "$pid" || true
+          trap - EXIT
+      - name: Measure HTTP acknowledgement and actual completion
+        run: |
+          set -euo pipefail
+          cat > /tmp/contract/stress.py <<'PY'
+          import asyncio,aiohttp,os,subprocess,time,json,csv,math,uuid,statistics
+          BASE='http://127.0.0.1:5080'
+          ROWS=int(os.environ['BENCH_ROWS']);DELAY=int(os.environ['BENCH_DELAY'])
+          def expected(a):
+              s=sum((100+(a*31+j*17)%4000)*(1+j%5) for j in range(ROWS));d=s*5//100 if s>=100000 else 0
+              return dict(subtotalCents=s,discountCents=d,totalCents=s-d)
+          V=[expected(a) for a in range(256)]
+          async def query(s,path,method='GET'):
+              async with s.request(method,BASE+path) as r:
+                  r.raise_for_status()
+                  return await r.json() if r.content_type=='application/json' else await r.read()
+          def pct(a,p):
+              return sorted(a)[math.ceil(len(a)*p)-1]
+          async def trial(mode,n,rep):
+              log=open('results/api.log','a')
+              proc=subprocess.Popen(['dotnet','/tmp/contract/bin/Release/net8.0/Api.dll'],env={**os.environ,'BENCH_MODE':mode},stdout=log,stderr=log)
+              timeout=aiohttp.ClientTimeout(total=180)
+              try:
+                  async with aiohttp.ClientSession(timeout=timeout) as ctl:
+                      for i in range(120):
+                          try: await query(ctl,'/health');break
+                          except Exception:
+                              if proc.poll() is not None:raise RuntimeError('API exited')
+                              await asyncio.sleep(.25)
+                      else:raise RuntimeError('health timeout')
+                      async with aiohttp.ClientSession(timeout=timeout,connector=aiohttp.TCPConnector(limit=0)) as client:
+                          route='sync' if mode=='direct' else 'async'
+                          async def submit(i,starts,acks):
+                              a=i%256; ident=str(uuid.uuid4())
+                              starts[ident]=(time.time(),a)
+                              async with client.post(f'{BASE}/{route}/{a}/{ident}') as r:
+                                  assert r.status==(200 if mode=='direct' else 202),(r.status,await r.text())
+                                  body=await r.json()
+                                  assert body==(V[a] if mode=='direct' else {'id':ident})
+                                  if mode=='queued':assert r.headers.get('Location')==f'/operations/{ident}'
+                                  acks[ident]=time.time()
+                          # Warm both endpoints with identical 64-operation burst; drain before reset.
+                          ws={};wa={}
+                          await asyncio.gather(*(submit(i,ws,wa) for i in range(64)))
+                          for _ in range(1800):
+                              p=await query(ctl,'/progress')
+                              if p=={'completed':64,'pending':0}:break
+                              await asyncio.sleep(.05)
+                          else:raise RuntimeError('warmup drain timeout')
+                          await query(ctl,'/reset','POST')
+                          starts={};acks={};peak_pending=0;first_all=None
+                          begin=time.time()
+                          async def observe():
+                              nonlocal peak_pending,first_all
+                              while True:
+                                  p=await query(ctl,'/progress')
+                                  peak_pending=max(peak_pending,p['pending'])
+                                  if p['completed']==n and p['pending']==0:
+                                      first_all=time.time();return
+                                  if time.time()-begin>180:raise RuntimeError('drain timeout')
+                                  await asyncio.sleep(.05)
+                          monitor=asyncio.create_task(observe())
+                          await asyncio.gather(*(submit(i,starts,acks) for i in range(n)))
+                          ack_end=max(acks.values())
+                          await monitor
+                          data=await query(ctl,'/results')
+                          assert len(data)==n
+                          assert set(x['id'] for x in data)==set(starts)
+                          for x in data:
+                              _,a=starts[x['id']]
+                              assert x['account']==a and all(x[k]==v for k,v in V[a].items())
+                          if mode=='queued':
+                              x=data[0]
+                              assert await query(ctl,'/operations/'+x['id'])==V[x['account']]
+                          ack=[(acks[k]-starts[k][0])*1000 for k in starts]
+                          # journal timestamp is before commit; completion visibility observed by the monitor.
+                          finish=[(x['finished']-starts[x['id']][0])*1000 for x in data]
+                          done=max(x['finished'] for x in data)
+                          row=dict(rows=ROWS,delay=DELAY,clients=n,rep=rep,mode=mode,ack_p50=round(pct(ack,.5),2),ack_p95=round(pct(ack,.95),2),ack_p99=round(pct(ack,.99),2),business_p95=round(pct(finish,.95),2),ack_seconds=round(ack_end-begin,3),visible_drain_seconds=round(first_all-begin,3),ack_rps=round(n/(ack_end-begin),2),completed_rps=round(n/(first_all-begin),2),finished_by_last_ack=sum(x['finished']<=ack_end for x in data),peak_pending=peak_pending,ok=n)
+                          print('CONTRACT_ROW '+json.dumps(row),flush=True)
+                          return row
+              finally:
+                  proc.terminate()
+                  try:proc.wait(timeout=10)
+                  except subprocess.TimeoutExpired:proc.kill();proc.wait()
+                  log.close()
+          async def main():
+              data=[]
+              for rep in (1,2):
+                  for n in (64,256,1024,2048):
+                      for mode in (('direct','queued') if rep==1 else ('queued','direct')):
+                          data.append(await trial(mode,n,rep))
+                          with open('results/results.csv','w') as f:
+                              w=csv.DictWriter(f,fieldnames=list(data[0]));w.writeheader();w.writerows(data)
+              for n in (64,256,1024,2048):
+                  a,b=([x for x in data if x['clients']==n and x['mode']==m] for m in ('direct','queued'))
+                  keys=['ack_p95','ack_p99','business_p95','ack_seconds','visible_drain_seconds','ack_rps','completed_rps','finished_by_last_ack','peak_pending']
+                  med=lambda d:{k:round(statistics.median(x[k] for x in d),2) for k in keys}
+                  print('CONTRACT_SUMMARY '+json.dumps(dict(rows=ROWS,delay=DELAY,clients=n,direct=med(a),queued=med(b))),flush=True)
+          asyncio.run(main())
+          PY
+          python -u /tmp/contract/stress.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: contract-${{ matrix.delay }}ms-${{ matrix.rows }}rows
+          path: results/
