@@ -1,0 +1,252 @@
+name: PostgreSQL async latency and burst screening
+on:
+  push:
+    branches: [experiment/postgres-sync-async]
+    paths: ['.github/workflows/postgres-latency-screen.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  benchmark:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      max-parallel: 18
+      matrix:
+        delay: [0, 1, 5, 10, 25, 50]
+        rows: [256, 1024, 4096]
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: bench
+          POSTGRES_PASSWORD: bench
+          POSTGRES_DB: bench
+        ports: ['5432:5432']
+        options: >-
+          --health-cmd "pg_isready -U bench -d bench"
+          --health-interval 2s --health-timeout 3s --health-retries 30
+    env:
+      BENCH_DB: Host=127.0.0.1;Database=bench;Username=bench;Password=bench;Maximum Pool Size=256;SSL Mode=Disable;Timeout=30;Command Timeout=60
+      BENCH_ROWS: ${{ matrix.rows }}
+      BENCH_DELAY: ${{ matrix.delay }}
+      ASPNETCORE_URLS: http://127.0.0.1:5080
+    steps:
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+      - name: Build API
+        shell: bash
+        run: |
+          mkdir -p /tmp/pgbench results
+          cd /tmp/pgbench
+          cat > Api.csproj <<'EOF'
+          <Project Sdk="Microsoft.NET.Sdk.Web">
+            <PropertyGroup><TargetFramework>net8.0</TargetFramework><ImplicitUsings>enable</ImplicitUsings><Nullable>enable</Nullable></PropertyGroup>
+            <ItemGroup><PackageReference Include="Npgsql" Version="8.0.8" /></ItemGroup>
+          </Project>
+          EOF
+          cat > Program.cs <<'EOF'
+          using Npgsql;
+          using System.Diagnostics;
+          var builder = WebApplication.CreateBuilder(args);
+          builder.Logging.ClearProviders();
+          var app = builder.Build();
+          await using var db = NpgsqlDataSource.Create(Environment.GetEnvironmentVariable("BENCH_DB")!);
+          var rows = int.Parse(Environment.GetEnvironmentVariable("BENCH_ROWS")!);
+          if (Environment.GetEnvironmentVariable("BENCH_INIT") == "1") {
+          await using (var seed = db.CreateCommand($"""
+              CREATE TABLE items (account integer NOT NULL, line integer NOT NULL, unit bigint NOT NULL, qty bigint NOT NULL, PRIMARY KEY(account,line));
+              CREATE TABLE journal (id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY, account integer NOT NULL, subtotal bigint NOT NULL, discount bigint NOT NULL, total bigint NOT NULL);
+              INSERT INTO items SELECT a,j,100+(a*31+j*17)%4000,1+j%5 FROM generate_series(0,255) a CROSS JOIN generate_series(0,{rows-1}) j;
+              ANALYZE items;
+              """)) await seed.ExecuteNonQueryAsync();
+          }
+          app.MapPost("/sync/{account:int}", (int account) => {
+              if (account is < 0 or >= 256) return Results.BadRequest();
+              using var conn = db.OpenConnection();
+              using var read = Read(conn, account);
+              long subtotal = 0;
+              using (var reader = read.ExecuteReader())
+                  while (reader.Read()) subtotal += Line(reader.GetInt64(0),reader.GetInt64(1));
+              var q = Price(subtotal);
+              using var write = Write(conn,account,q);
+              write.ExecuteNonQuery();
+              return Results.Ok(q);
+          });
+          app.MapPost("/async/{account:int}", async (int account, CancellationToken ct) => {
+              if (account is < 0 or >= 256) return Results.BadRequest();
+              await using var conn = await db.OpenConnectionAsync(ct);
+              await using var read = Read(conn,account);
+              long subtotal = 0;
+              await using (var reader = await read.ExecuteReaderAsync(ct))
+                  while (await reader.ReadAsync(ct)) subtotal += Line(reader.GetInt64(0),reader.GetInt64(1));
+              var q = Price(subtotal);
+              await using var write = Write(conn,account,q);
+              await write.ExecuteNonQueryAsync(ct);
+              return Results.Ok(q);
+          });
+          app.MapGet("/health", () => Results.Ok());
+          app.MapGet("/probe", async () => {
+              await using var conn = await db.OpenConnectionAsync();
+              await using var cmd = new NpgsqlCommand("SELECT 1",conn);
+              await cmd.ExecuteScalarAsync();
+              var sw = Stopwatch.StartNew();
+              for(int i=0;i<20;i++) await cmd.ExecuteScalarAsync();
+              return Results.Ok(sw.Elapsed.TotalMilliseconds/20);
+          });
+          app.MapPost("/reset", async () => { await using var cmd = db.CreateCommand("TRUNCATE journal RESTART IDENTITY"); await cmd.ExecuteNonQueryAsync(); return Results.Ok(); });
+          app.MapGet("/count", async () => { await using var cmd = db.CreateCommand("SELECT count(*) FROM journal"); return Results.Ok(await cmd.ExecuteScalarAsync()); });
+          app.MapGet("/metrics", () => { using var p = Process.GetCurrentProcess(); return Results.Ok(new { cpu = p.TotalProcessorTime.TotalSeconds, threads = ThreadPool.ThreadCount, rss = p.WorkingSet64 }); });
+          app.Run();
+          static long Line(long u,long q) => checked(u*q);
+          static Quote Price(long s) { var d=s>=100000?s*5/100:0; return new(s,d,s-d); }
+          static NpgsqlCommand Read(NpgsqlConnection c,int a) { var cmd=new NpgsqlCommand("SELECT unit,qty FROM items WHERE account=@a ORDER BY line",c); cmd.Parameters.AddWithValue("a",a); return cmd; }
+          static NpgsqlCommand Write(NpgsqlConnection c,int a,Quote q) { var cmd=new NpgsqlCommand("INSERT INTO journal(account,subtotal,discount,total) VALUES (@a,@s,@d,@t)",c); cmd.Parameters.AddWithValue("a",a); cmd.Parameters.AddWithValue("s",q.SubtotalCents); cmd.Parameters.AddWithValue("d",q.DiscountCents); cmd.Parameters.AddWithValue("t",q.TotalCents); return cmd; }
+          record Quote(long SubtotalCents,long DiscountCents,long TotalCents);
+          EOF
+          dotnet build -c Release
+          python -m pip install aiohttp==3.12.15
+      - name: Configure PostgreSQL and verify network delay
+        shell: bash
+        env:
+          PG_ID: ${{ job.services.postgres.id }}
+        run: |
+          set -euo pipefail
+          docker exec "$PG_ID" psql -U bench -d bench -c "ALTER SYSTEM SET max_connections = 300"
+          docker restart "$PG_ID"
+          for i in $(seq 1 60); do docker exec "$PG_ID" pg_isready -U bench -d bench && break; sleep 1; done
+          mkdir -p results
+          lscpu > results/hardware.txt
+          dotnet --info >> results/hardware.txt
+          BENCH_INIT=1 dotnet /tmp/pgbench/bin/Release/net8.0/Api.dll > results/init.log 2>&1 &
+          pid=$!
+          trap 'kill "$pid" 2>/dev/null || true' EXIT
+          for i in $(seq 1 90); do curl -fsS http://127.0.0.1:5080/health && break; sleep 1; done
+          base=$(curl -fsS http://127.0.0.1:5080/probe)
+          if [ "$BENCH_DELAY" -gt 0 ]; then
+            sudo tc qdisc add dev lo root handle 1: prio bands 3 priomap 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+            sudo tc qdisc add dev lo parent 1:3 handle 30: netem delay "${BENCH_DELAY}ms" limit 100000
+            sudo tc filter add dev lo protocol ip parent 1: prio 1 u32 match ip protocol 6 0xff match ip sport 5432 0xffff flowid 1:3
+          fi
+          measured=$(curl -fsS http://127.0.0.1:5080/probe)
+          python - "$base" "$measured" <<'PY'
+          import os, sys, json
+          d=int(os.environ['BENCH_DELAY']); a,b=map(float,sys.argv[1:])
+          print("RTT_PROBE "+json.dumps(dict(delay=d,baseline_ms=a,measured_ms=b)),flush=True)
+          with open('results/rtt.json','w') as f: json.dump(dict(delay=d,baseline_ms=a,measured_ms=b),f)
+          assert d==0 or b-a>=d*0.5, "Network delay not observed"
+          PY
+          sudo tc -s qdisc show dev lo
+          kill "$pid"
+          wait "$pid" || true
+          trap - EXIT
+      - name: Execute fresh-process paired trials
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat > /tmp/pgbench/stress.py <<'PY'
+          import asyncio, aiohttp, csv, json, math, time, statistics, os, subprocess
+          BASE='http://127.0.0.1:5080'
+          ROWS=int(os.environ['BENCH_ROWS'])
+          DELAY=int(os.environ['BENCH_DELAY'])
+          LEVELS=[64,256,512,2048]
+          def expected(a):
+              s=sum((100+(a*31+j*17)%4000)*(1+j%5) for j in range(ROWS))
+              d=s*5//100 if s>=100000 else 0
+              return dict(subtotalCents=s,discountCents=d,totalCents=s-d)
+          VALUES=[expected(a) for a in range(256)]
+          async def query(s,path,method='GET'):
+              async with s.request(method,BASE+path) as r:
+                  r.raise_for_status()
+                  return await r.json() if r.content_type=='application/json' else await r.read()
+          async def load(s,route,n,seconds=None):
+              start=time.perf_counter(); deadline=start+seconds if seconds is not None else None
+              async def worker(i):
+                  ls=[]; errors=0; j=0
+                  while j==0 or (deadline is not None and time.perf_counter()<deadline):
+                      a=(i*17+j)%256; j+=1; t=time.perf_counter()
+                      try:
+                          if await query(s,f'/{route}/{a}','POST')!=VALUES[a]: errors+=1
+                          else: ls.append((time.perf_counter()-t)*1000)
+                      except Exception: errors+=1
+                  return ls,errors
+              parts=await asyncio.gather(*(worker(i) for i in range(n)))
+              elapsed=time.perf_counter()-start
+              lat=sorted(x for l,e in parts for x in l)
+              pct=lambda p:round(lat[math.ceil(p*len(lat))-1],3) if lat else None
+              return dict(ok=len(lat),errors=sum(e for l,e in parts),elapsed=round(elapsed,3),rps=round(len(lat)/elapsed,2),p50=pct(.5),p95=pct(.95),p99=pct(.99))
+          def procstats(pid):
+              with open(f'/proc/{pid}/status') as f:
+                  d=dict(x.split(':',1) for x in f if ':' in x)
+              return int(d['Threads']),int(d['VmRSS'].split()[0])/1024
+          async def measure(s,ctl,pid,route,n,seconds):
+              await query(ctl,'/reset','POST')
+              before=await query(ctl,'/metrics')
+              task=asyncio.create_task(load(s,route,n,seconds))
+              peak_threads,peak_rss=procstats(pid)
+              while not task.done():
+                  th,rss=procstats(pid); peak_threads=max(th,peak_threads); peak_rss=max(rss,peak_rss)
+                  await asyncio.sleep(.1)
+              result=await task
+              after=await query(ctl,'/metrics')
+              count=await query(ctl,'/count')
+              return dict(**result,journal=count,valid=(count==result['ok'] and result['errors']==0),cpu_cores=round((after['cpu']-before['cpu'])/result['elapsed'],3),peak_os_threads=peak_threads,peak_rss_mib=round(peak_rss,1))
+          async def main():
+              timeout=aiohttp.ClientTimeout(total=90)
+              records=[]
+              for rep in (1,2):
+                  for n in LEVELS:
+                      for route in (('sync','async') if rep%2 else ('async','sync')):
+                          with open('results/api.log','a') as log:
+                              p=subprocess.Popen(['dotnet','/tmp/pgbench/bin/Release/net8.0/Api.dll'],stdout=log,stderr=log)
+                              try:
+                                  async with aiohttp.ClientSession(timeout=timeout) as ctl:
+                                      for i in range(120):
+                                          try:
+                                              await query(ctl,'/health'); break
+                                          except Exception:
+                                              if p.poll() is not None: raise RuntimeError('API exited')
+                                              await asyncio.sleep(.25)
+                                      else: raise RuntimeError('API health timeout')
+                                      async with aiohttp.ClientSession(timeout=timeout,connector=aiohttp.TCPConnector(limit=n)) as s:
+                                          warm=await load(s,route,4,1.5)
+                                          for profile,seconds in (('burst',None),('steady',8)):
+                                              if profile=='steady':
+                                                  warm=await load(s,route,n,3)
+                                              result=await measure(s,ctl,p.pid,route,n,seconds)
+                                              row=dict(rep=rep,rows=ROWS,delay=DELAY,clients=n,route=route,profile=profile,**result,warmup_errors=warm['errors'])
+                                              records.append(row)
+                                              with open('results/results.csv','w') as f:
+                                                  w=csv.DictWriter(f,fieldnames=list(row)); w.writeheader(); w.writerows(records)
+                                              print("BENCH_ROW "+json.dumps(row),flush=True)
+                              finally:
+                                  p.terminate()
+                                  try: p.wait(timeout=8)
+                                  except subprocess.TimeoutExpired: p.kill(); p.wait()
+              lines=[]
+              for n in LEVELS:
+                  for profile in ('burst','steady'):
+                      a,b=([r for r in records if r['clients']==n and r['route']==route and r['profile']==profile] for route in ('sync','async'))
+                      med=lambda rs,k:statistics.median(r[k] for r in rs) if all(r[k] is not None for r in rs) else None
+                      x,y=med(a,'rps'),med(b,'rps')
+                      summary=dict(rows=ROWS,delay=DELAY,clients=n,profile=profile,sync_rps=x,async_rps=y,delta_pct=round((y/x-1)*100,2) if x else None,sync_p95=med(a,'p95'),async_p95=med(b,'p95'),sync_p99=med(a,'p99'),async_p99=med(b,'p99'),sync_threads=med(a,'peak_os_threads'),async_threads=med(b,'peak_os_threads'),sync_rss=med(a,'peak_rss_mib'),async_rss=med(b,'peak_rss_mib'),sync_errors=sum(r['errors'] for r in a),async_errors=sum(r['errors'] for r in b),all_valid=all(r['valid'] and not r['warmup_errors'] for r in a+b))
+                      print("BENCH_SUMMARY "+json.dumps(summary),flush=True)
+                      lines.append(summary)
+              with open('results/summary.json','w') as f: json.dump(lines,f,indent=2)
+              with open(os.environ['GITHUB_STEP_SUMMARY'],'a') as f:
+                  f.write('| Profile | Clients | Sync rps | Async rps | Async gain % | Sync p95 | Async p95 | Valid |\n|---|---:|---:|---:|---:|---:|---:|---|\n')
+                  for x in lines: f.write(f"| {x['profile']} | {x['clients']} | {x['sync_rps']} | {x['async_rps']} | {x['delta_pct']} | {x['sync_p95']} | {x['async_p95']} | {x['all_valid']} |\n")
+              if not all(r['valid'] and not r['warmup_errors'] for r in records): raise SystemExit(1)
+          asyncio.run(main())
+          PY
+          python -u /tmp/pgbench/stress.py
+      - name: Record traffic shaping counters
+        if: always()
+        run: sudo tc -s qdisc show dev lo | tee results/netem.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: pg-latency-${{ matrix.delay }}ms-${{ matrix.rows }}rows
+          path: results/
